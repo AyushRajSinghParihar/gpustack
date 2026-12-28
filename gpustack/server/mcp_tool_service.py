@@ -304,12 +304,19 @@ async def sync_mcp_tools(
             message=str(e),
         )
         if not dry_run:
-            server.status = status
-            server.status_reason = reason
-            server.status_message = message
-            server.last_synced_at = now
-            session.add(server)
-            queue_server_gateway_refresh(session, server)
+            # Through update(): the row change publishes the server UPDATED
+            # event the controller and the watch streams act on, so a failed
+            # sync reaches the gateway rule without waiting for a resync.
+            await server.update(
+                session,
+                source={
+                    "status": status,
+                    "status_reason": reason,
+                    "status_message": message,
+                    "last_synced_at": now,
+                },
+                auto_commit=False,
+            )
             await session.commit()
         return McpToolSyncResult(
             dry_run=dry_run,
@@ -345,15 +352,20 @@ async def sync_mcp_tools(
 
     if not dry_run:
         # Learned from the initialize response; an apply persists it with the
-        # rest of the reconcile, a dry run only reports it in the result.
-        server.session_required = result.session_required
-        server.protocol_version = result.protocol_version
-        server.last_synced_at = now
-        server.status = status
-        server.status_reason = reason
-        server.status_message = message
-        session.add(server)
-        queue_server_gateway_refresh(session, server)
+        # rest of the reconcile, a dry run only reports it in the result. The
+        # write goes through update() so the UPDATED event follows the commit.
+        await server.update(
+            session,
+            source={
+                "session_required": result.session_required,
+                "protocol_version": result.protocol_version,
+                "last_synced_at": now,
+                "status": status,
+                "status_reason": reason,
+                "status_message": message,
+            },
+            auto_commit=False,
+        )
         await session.commit()
 
     return McpToolSyncResult(
@@ -578,25 +590,36 @@ async def provider_tool_table(
     ).all()
     if not tools:
         return []
+    # One round trip for every tool that carries its own grant set: the
+    # provider table is rebuilt on each reconcile, and a per-tool SELECT made
+    # that O(tools) queries for a server with many restricted tools.
+    overridden_ids = [
+        tool.id
+        for tool in tools
+        if tool.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
+    ]
+    grants_by_tool: Dict[int, List[int]] = {}
+    if overridden_ids:
+        links = (
+            await session.exec(
+                select(McpToolPrincipalLink).where(
+                    col(McpToolPrincipalLink.tool_id).in_(overridden_ids),
+                    McpToolPrincipalLink.deleted_at.is_(None),
+                )
+            )
+        ).all()
+        for link in links:
+            grants_by_tool.setdefault(link.tool_id, []).append(link.principal_id)
     server_grants: Optional[List[int]] = None
     admin_ids: Optional[List[int]] = None
+    expanded_grants: Dict[Tuple[int, ...], List[int]] = {}
     table: List[Dict[str, Any]] = []
     for tool in tools:
         policy = effective_tool_policy(tool, server)
         users: List[int] = []
         if policy == AccessPolicyEnum.ALLOWED_PRINCIPALS:
             if tool.access_policy is not None:
-                grant_ids = [
-                    row.principal_id
-                    for row in (
-                        await session.exec(
-                            select(McpToolPrincipalLink).where(
-                                McpToolPrincipalLink.tool_id == tool.id,
-                                McpToolPrincipalLink.deleted_at.is_(None),
-                            )
-                        )
-                    ).all()
-                ]
+                grant_ids = grants_by_tool.get(tool.id, [])
             else:
                 if server_grants is None:
                     server_grants = [
@@ -611,7 +634,11 @@ async def provider_tool_table(
                         ).all()
                     ]
                 grant_ids = server_grants
-            users = await expand_grant_user_ids(session, grant_ids)
+            # Tools that share a grant set share its user expansion too.
+            key = tuple(sorted(set(grant_ids)))
+            if key not in expanded_grants:
+                expanded_grants[key] = await expand_grant_user_ids(session, grant_ids)
+            users = expanded_grants[key]
             if admin_ids is None:
                 admin_ids = await platform_admin_user_ids(session)
             users = sorted(set(users) | set(admin_ids))

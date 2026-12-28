@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 
 from gpustack.api.exceptions import (
     AlreadyExistsException,
+    BadRequestException,
     ForbiddenException,
     InternalServerErrorException,
     InvalidException,
@@ -42,7 +43,7 @@ from gpustack.schemas.mcp_servers import (
     McpServerUpdate,
 )
 from gpustack.schemas.model_routes import AccessPolicyEnum
-from gpustack.schemas.principals import OrgRole, PrincipalType
+from gpustack.schemas.principals import OrgRole, Principal, PrincipalType
 from gpustack.server.db import get_session
 
 
@@ -79,8 +80,19 @@ def _create_input():
     )
 
 
+def _stub_create_checks(monkeypatch):
+    """The owner-kind lookup answers with an Org; the destination policy is
+    stubbed to "not refused" by the module-wide fixture."""
+    monkeypatch.setattr(
+        Principal,
+        "one_by_id",
+        AsyncMock(return_value=SimpleNamespace(kind=PrincipalType.ORG)),
+    )
+
+
 @pytest.mark.asyncio
 async def test_a_unique_slug_race_is_reported_as_a_409(monkeypatch):
+    _stub_create_checks(monkeypatch)
     monkeypatch.setattr(McpServer, "one_by_fields", AsyncMock(return_value=None))
 
     async def _create(*args, **kwargs):
@@ -104,6 +116,7 @@ async def test_a_unique_slug_race_is_reported_as_a_409(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_an_unexpected_create_failure_hides_the_database_error(monkeypatch):
+    _stub_create_checks(monkeypatch)
     monkeypatch.setattr(McpServer, "one_by_fields", AsyncMock(return_value=None))
 
     async def _create(*args, **kwargs):
@@ -119,6 +132,61 @@ async def test_an_unexpected_create_failure_hides_the_database_error(monkeypatch
 
     assert "upstream-secret" not in raised.value.message
     assert raised.value.message == "Failed to create MCP server 'docs'"
+
+
+@pytest.mark.asyncio
+async def test_create_refuses_an_owner_that_is_not_an_organization(monkeypatch):
+    """Ownership drives the public path, the default grant and the management
+    view, all of which are defined in terms of an Org. A platform admin's
+    personal scope names a USER principal, and that must not become an owner;
+    the create route is also `require_org_role`-gated, which returns early for
+    admins, so the role check alone does not catch it."""
+    monkeypatch.setattr(
+        Principal,
+        "one_by_id",
+        AsyncMock(return_value=SimpleNamespace(kind=PrincipalType.USER)),
+    )
+    create = AsyncMock()
+    monkeypatch.setattr(McpServer, "create", create)
+
+    with pytest.raises(BadRequestException) as raised:
+        await create_mcp_server(
+            session=_FakeSession(), ctx=_ctx(), input=_create_input(), request=None
+        )
+
+    assert "organization context" in raised.value.message
+    create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_create_refuses_a_destination_the_control_plane_would_not_dial(
+    monkeypatch,
+):
+    """The gateway sends the caller's traffic to this address, so it is held to
+    the connect policy the control plane applies before its own dials:
+    loopback, link-local and unallowlisted private space never get stored."""
+    _stub_create_checks(monkeypatch)
+    monkeypatch.setattr(McpServer, "one_by_fields", AsyncMock(return_value=None))
+    create = AsyncMock()
+    monkeypatch.setattr(McpServer, "create", create)
+    monkeypatch.setattr(
+        mcp_servers,
+        "registration_refusal",
+        AsyncMock(
+            return_value=(
+                "refusing to connect to 'mcp.internal': it resolves to a "
+                "loopback address"
+            )
+        ),
+    )
+
+    with pytest.raises(BadRequestException) as raised:
+        await create_mcp_server(
+            session=_FakeSession(), ctx=_ctx(), input=_create_input(), request=None
+        )
+
+    assert "loopback address" in raised.value.message
+    create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -232,6 +300,32 @@ async def test_a_new_endpoint_accepts_a_reentered_credential(monkeypatch):
     assert source["auth"]["token"] == "new-secret"
     assert source["status"] == McpServerStatusEnum.PROGRESSING
     assert source["status_reason"] == McpServerStatusReasonEnum.SYNCING
+
+
+@pytest.mark.asyncio
+async def test_a_new_endpoint_the_control_plane_would_not_dial_is_refused(monkeypatch):
+    """A changed address gets the same destination policy as create, before the
+    stored credential is merged onto it."""
+    monkeypatch.setattr(
+        mcp_servers,
+        "registration_refusal",
+        AsyncMock(
+            return_value=(
+                "refusing to connect to '169.254.169.254': it resolves to a "
+                "link-local address"
+            )
+        ),
+    )
+
+    with pytest.raises(BadRequestException) as raised:
+        await _update_server(
+            monkeypatch,
+            name="docs",
+            endpoint_url="https://169.254.169.254/mcp",
+            auth={"type": "bearer", "token": "new-secret"},
+        )
+
+    assert "link-local address" in raised.value.message
 
 
 @pytest.mark.asyncio

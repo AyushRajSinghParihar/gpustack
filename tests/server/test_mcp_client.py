@@ -475,6 +475,110 @@ def test_an_rpc_error_redacts_the_configured_secrets_and_is_bounded():
     assert len(message) < 600
 
 
+def test_an_rpc_error_redacts_the_encoded_basic_credential():
+    """Basic auth puts base64(user:password) on the wire. An upstream that
+    echoes the header carries that text, which contains neither the raw
+    password nor a substring match for it, so redaction has to know the
+    encoded form too -- and it has to be the same encoding the request sends."""
+    auth = McpUpstreamAuth(type="basic", username="alice", password="basic-secret")
+    headers: dict = {}
+    auth.apply(headers)
+    encoded = headers["Authorization"].removeprefix("Basic ")
+
+    with pytest.raises(McpClientError) as raised:
+        mcp_client._extract_result({"error": {"message": f"rejected {encoded}"}}, auth)
+
+    message = str(raised.value)
+    assert encoded not in message
+    assert "basic-secret" not in message
+    assert "[redacted]" in message
+
+
+def test_the_private_cidr_parse_follows_the_setting_not_the_first_value(monkeypatch):
+    """The parsed networks are cached per raw setting, so an operator change
+    takes effect on the next check instead of being pinned to the first value
+    the process saw."""
+    monkeypatch.setattr("gpustack.envs.MCP_ALLOW_PRIVATE_CIDRS", "10.0.0.0/8")
+    assert _refuse_address(ipaddress.ip_address("192.168.1.1")) == "private address"
+
+    monkeypatch.setattr(
+        "gpustack.envs.MCP_ALLOW_PRIVATE_CIDRS", "10.0.0.0/8,192.168.0.0/16"
+    )
+    assert _refuse_address(ipaddress.ip_address("192.168.1.1")) is None
+
+
+def _addrinfo_returning(*addresses):
+    async def _resolve(host, port):
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))
+            for address in addresses
+        ]
+
+    return _resolve
+
+
+@pytest.mark.asyncio
+async def test_resolve_target_refuses_the_whole_set_when_one_address_is_refused(
+    monkeypatch,
+):
+    """A name with one safe and one refused address is a rebinding away from the
+    refused one, so the whole set is refused rather than the safe subset."""
+    monkeypatch.setattr(
+        mcp_client,
+        "_addrinfo",
+        _addrinfo_returning("93.184.216.34", "127.0.0.1"),
+    )
+
+    with pytest.raises(McpClientError) as raised:
+        await mcp_client._resolve_target("https://mcp.example.com/mcp")
+
+    assert "loopback address" in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "address,allowlist,refused",
+    [
+        ("127.0.0.1", "", "loopback address"),
+        ("169.254.169.254", "", "link-local address"),
+        ("10.1.2.3", "", "private address"),
+        ("10.1.2.3", "10.0.0.0/8", None),
+        ("93.184.216.34", "", None),
+    ],
+)
+async def test_registration_refuses_what_the_control_plane_would_not_dial(
+    monkeypatch, address, allowlist, refused
+):
+    """Registering an upstream applies the connect policy before the address is
+    stored, so the gateway is never pointed at loopback, the cloud metadata
+    address, or private space the operator has not allowlisted."""
+    monkeypatch.setattr("gpustack.envs.MCP_ALLOW_PRIVATE_CIDRS", allowlist)
+    monkeypatch.setattr(mcp_client, "_addrinfo", _addrinfo_returning(address))
+
+    refusal = await mcp_client.registration_refusal("https://mcp.example.com/mcp")
+
+    assert (refusal is None) is (refused is None)
+    if refused is not None:
+        assert refused in refusal
+
+
+@pytest.mark.asyncio
+async def test_registration_does_not_refuse_a_name_that_does_not_resolve_yet(
+    monkeypatch,
+):
+    """The gateway resolves the name on its own and the first probe reports the
+    failure, so a record that does not exist yet is not a policy violation.
+    That independence is also the bound of the check: a name that resolves to
+    a refused address only later is beyond what registration can see."""
+
+    async def _resolve(host, port):
+        raise OSError("name or service not known")
+
+    monkeypatch.setattr(mcp_client, "_addrinfo", _resolve)
+
+    assert await mcp_client.registration_refusal("https://mcp.example.com/mcp") is None
+
+
 @pytest.mark.asyncio
 async def test_the_pinned_resolver_falls_back_to_any_port_for_the_host():
     from aiohttp.abc import ResolveResult

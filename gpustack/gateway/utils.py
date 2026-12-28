@@ -1420,8 +1420,12 @@ async def ensure_mcp_server_ingress(
         )
     except ApiException as e:
         if e.status != 404:
+            # Anything but "not there yet" (RBAC, an unavailable API server)
+            # leaves the route's real state unknown. Re-raise so the reconcile
+            # reports the failure and retries instead of marking the server
+            # Ready over an Ingress that was never read or written.
             logger.error(f"Failed to get ingress {ingress_name}: {e}")
-            return
+            raise
         existing_ingress = None
     anchor = await mirror_from_anchor_ingress(
         network_v1_client=networking_api,

@@ -26,6 +26,7 @@ import socket
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
@@ -46,6 +47,17 @@ class McpClientError(Exception):
     """A discovery or probe failure whose message is safe to show a caller."""
 
 
+def _basic_credentials(auth: "McpUpstreamAuth") -> str:
+    """The ``Authorization`` value a Basic login sends, exactly as encoded.
+
+    Shared by the request path and by redaction: an upstream that echoes the
+    header carries the base64 text, not the raw password, so the wire form is
+    the one both have to agree on.
+    """
+    raw = f"{auth.username}:{auth.password or ''}".encode()
+    return "Basic " + base64.b64encode(raw).decode()
+
+
 @dataclass
 class McpUpstreamAuth:
     """The upstream credentials to attach, as stored on the server row."""
@@ -60,8 +72,7 @@ class McpUpstreamAuth:
         if self.type == "bearer" and self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         elif self.type == "basic" and self.username is not None:
-            raw = f"{self.username}:{self.password or ''}".encode()
-            headers["Authorization"] = "Basic " + base64.b64encode(raw).decode()
+            headers["Authorization"] = _basic_credentials(self)
         elif self.type == "headers" and self.headers:
             for name, value in self.headers.items():
                 headers[name] = value
@@ -117,10 +128,10 @@ def validate_mcp_endpoint_url(url: str) -> str:
     return url
 
 
-def _allowed_private_networks() -> List[ipaddress.IPv4Network | ipaddress.IPv6Network]:
-    raw = (envs.MCP_ALLOW_PRIVATE_CIDRS or "").strip()
-    if not raw:
-        return []
+@lru_cache(maxsize=16)
+def _parse_private_networks(
+    raw: str,
+) -> List[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     networks = []
     for entry in raw.split(","):
         entry = entry.strip()
@@ -133,6 +144,16 @@ def _allowed_private_networks() -> List[ipaddress.IPv4Network | ipaddress.IPv6Ne
                 f"GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS entry {entry!r} is not a CIDR"
             ) from e
     return networks
+
+
+def _allowed_private_networks() -> List[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    raw = (envs.MCP_ALLOW_PRIVATE_CIDRS or "").strip()
+    if not raw:
+        return []
+    # The cache is keyed on the raw setting, so an operator (or a test) that
+    # changes it sees the new value; only the parsing of an unchanged value is
+    # reused, and that parse is on the per-address hot path of every check.
+    return _parse_private_networks(raw)
 
 
 def _refuse_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> Optional[str]:
@@ -168,36 +189,49 @@ def _refuse_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> Option
     return None
 
 
+async def _addrinfo(host: str, port: int) -> List[Any]:
+    loop = asyncio.get_running_loop()
+    return await loop.getaddrinfo(
+        host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
+    )
+
+
+def _first_refusal(host: str, infos: List[Any]) -> Optional[str]:
+    """Why one of ``host``'s resolved addresses may not be connected to, or None.
+
+    The whole set is refused rather than the safe subset used: a hostname with
+    one safe and one refused address is a DNS rebinding away from reaching the
+    refused one, and aiohttp would happily try the next address on failure.
+    """
+    for _family, _socktype, _proto, _canonname, sockaddr in infos:
+        try:
+            ip = ipaddress.ip_address(sockaddr[0])
+        except ValueError:
+            return f"{host!r} resolved to an unusable address"
+        reason = _refuse_address(ip)
+        if reason is not None:
+            return f"refusing to connect to {host!r}: it resolves to a {reason}"
+    return None
+
+
 async def _resolve_target(url: str) -> Dict[Tuple[str, int], List[ResolveResult]]:
     """Resolve ``url``'s host and return the validated addresses, pinned.
 
-    Raises :class:`McpClientError` when any resolved address is refused. The
-    whole set is refused rather than the safe subset used: a hostname with one
-    safe and one refused address is a DNS rebinding away from reaching the
-    refused one, and aiohttp would happily try the next address on failure.
+    Raises :class:`McpClientError` when any resolved address is refused.
     """
     parsed = urlsplit(url)
     host = parsed.hostname
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    loop = asyncio.get_running_loop()
     try:
-        infos = await loop.getaddrinfo(
-            host, port, family=socket.AF_UNSPEC, type=socket.SOCK_STREAM
-        )
+        infos = await _addrinfo(host, port)
     except OSError as e:
         raise McpClientError(f"could not resolve {host!r}: {e}") from e
+    refusal = _first_refusal(host, infos)
+    if refusal is not None:
+        raise McpClientError(refusal)
     results: Dict[str, ResolveResult] = {}
     for family, _socktype, proto, _canonname, sockaddr in infos:
         address = sockaddr[0]
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            raise McpClientError(f"{host!r} resolved to an unusable address")
-        reason = _refuse_address(ip)
-        if reason is not None:
-            raise McpClientError(
-                f"refusing to connect to {host!r}: it resolves to a {reason}"
-            )
         results[address] = ResolveResult(
             hostname=host,
             host=address,
@@ -209,6 +243,26 @@ async def _resolve_target(url: str) -> Dict[Tuple[str, int], List[ResolveResult]
     if not results:
         raise McpClientError(f"could not resolve {host!r}")
     return {(host, port): list(results.values())}
+
+
+async def registration_refusal(url: str) -> Optional[str]:
+    """Why ``url`` may not be registered as an upstream, or ``None``.
+
+    Registration applies the address policy the control plane enforces before
+    it dials, so an operator cannot point the gateway at loopback or the cloud
+    metadata address. A name that does not resolve right now is not refused:
+    the gateway resolves it on its own, and the first probe reports the
+    failure. That independence also bounds the check -- a name that resolves
+    to a refused address only later is beyond what registration can see.
+    """
+    parsed = urlsplit(url)
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = await _addrinfo(host, port)
+    except OSError:
+        return None
+    return _first_refusal(host, infos)
 
 
 class _PinnedResolver(AbstractResolver):
@@ -267,6 +321,11 @@ def _secret_values(auth: Optional[McpUpstreamAuth]) -> List[str]:
     for value in (auth.token, auth.password):
         if value:
             values.append(value)
+    if auth.type == "basic" and auth.username is not None:
+        # The wire form: an upstream error that echoes the Authorization
+        # header carries the encoded pair, which contains neither the raw
+        # password nor a substring match for it.
+        values.append(_basic_credentials(auth).removeprefix("Basic "))
     if auth.headers:
         values.extend(value for value in auth.headers.values() if value)
     return values

@@ -17,6 +17,7 @@ from fastapi import FastAPI
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -658,6 +659,93 @@ async def test_provider_tool_table_admits_platform_admins_without_grants(session
 
     (row,) = await service.provider_tool_table(session, server)
     assert row["users"] == [ADMIN_ID]
+
+
+@pytest.mark.asyncio
+async def test_provider_tool_table_reads_tool_grants_in_one_query(session):
+    """The provider table is rebuilt on every reconcile, so the tools that
+    carry their own override share one grant query instead of a SELECT per
+    tool."""
+    server = await _add(session, _server("srv", AccessPolicyEnum.AUTHED))
+    for index in range(3):
+        tool = await _add(
+            session,
+            _tool(
+                server.id,
+                f"t{index}",
+                enabled=True,
+                access_policy=AccessPolicyEnum.ALLOWED_PRINCIPALS,
+            ),
+        )
+        await _add(
+            session, McpToolPrincipalLink(tool_id=tool.id, principal_id=MEMBER_ID)
+        )
+
+    statements: list = []
+    engine = session.bind.sync_engine
+
+    def _record(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        table = await service.provider_tool_table(session, server)
+    finally:
+        event.remove(engine, "before_cursor_execute", _record)
+
+    grants_table = McpToolPrincipalLink.__table__.name
+    grant_reads = [s for s in statements if grants_table in s]
+    assert len(grant_reads) == 1
+    assert [row["users"] for row in table] == [[ADMIN_ID, MEMBER_ID]] * 3
+
+
+@pytest.mark.asyncio
+async def test_sync_writes_the_server_through_active_record(session, monkeypatch):
+    """The status write goes through ``update()``: that is what publishes the
+    server UPDATED event after the commit, so the controller re-renders the
+    provider rule and the watch streams see the new status without waiting for
+    a resync."""
+    server = await _add(session, _server("srv"))
+    _mock_discover(
+        monkeypatch, [DiscoveredTool(name="t", description="d", input_schema={})]
+    )
+    writes = []
+    original = McpServer.update
+
+    async def _spy(self, session_, source=None, auto_commit=True):
+        writes.append((self.id, dict(source or {}), auto_commit))
+        return await original(self, session_, source=source, auto_commit=auto_commit)
+
+    monkeypatch.setattr(McpServer, "update", _spy)
+
+    await service.sync_mcp_tools(session, server, dry_run=False)
+
+    (write,) = [w for w in writes if w[0] == server.id]
+    _id, source, auto_commit = write
+    # One commit carries the tool rows and the status together.
+    assert auto_commit is False
+    assert source["last_synced_at"] is not None
+    assert {"status", "status_reason", "status_message"} <= set(source)
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_server_frees_its_slug_for_reuse(app, session):
+    """Deletion removes the row rather than leaving a tombstone under the plain
+    (owner, slug) constraint, so the public path can be registered again at
+    once. MySQL and OceanBase have no partial unique index to scope that
+    constraint to live rows, so the hard delete is what holds the invariant on
+    every supported database."""
+    retired = await _add(session, _server("docs"))
+
+    async with _client(app, session, _owner_ctx()) as client:
+        response = await client.delete(f"/mcp-servers/{retired.id}")
+
+    assert response.status_code == 200
+    # SQLite reuses the id of the removed row, so the proof is that the same
+    # (owner, slug) can be inserted again without the constraint firing.
+    recreated = await _add(session, _server("docs"))
+    assert recreated.slug == "docs"
+    assert recreated.deleted_at is None
 
 
 @pytest.mark.asyncio

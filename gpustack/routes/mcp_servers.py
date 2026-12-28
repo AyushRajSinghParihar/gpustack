@@ -84,6 +84,7 @@ from gpustack.server.mcp_client import (
     McpUpstreamAuth,
     call_tool,
     discover_tools,
+    registration_refusal,
 )
 
 logger = logging.getLogger(__name__)
@@ -438,6 +439,7 @@ async def create_mcp_server(
 ):
     with ManagementAudit(ctx, "mcp_server.create", request) as audit:
         target_org_id = ctx.current_principal_id or platform_principal_id()
+        await _assert_org_context(session, target_org_id)
         audit.bind_tenant(target_org_id)
         existing = await McpServer.one_by_fields(
             session,
@@ -451,6 +453,12 @@ async def create_mcp_server(
             raise AlreadyExistsException(
                 message=f"MCP server with slug '{input.slug}' already exists."
             )
+        # The gateway dials this address with the caller's traffic, so the
+        # same destination policy the control plane applies before it dials
+        # is applied before the address is ever stored.
+        refusal = await registration_refusal(input.endpoint_url)
+        if refusal is not None:
+            raise BadRequestException(message=refusal)
 
         source = input.model_dump(exclude={"auth", "principals"})
         try:
@@ -532,6 +540,24 @@ async def create_mcp_server(
             ) from None
 
 
+async def _assert_org_context(session: AsyncSession, owner_id: int) -> None:
+    """An MCP server is owned by an Org, never by a user or a group.
+
+    ``current_principal_id`` follows the acting scope, and a platform admin's
+    personal scope names their own USER principal. The public path, the default
+    grant and the management view are all derived in terms of an owning Org, so
+    a non-Org owner is refused before anything is written.
+    """
+    owner = await Principal.one_by_id(session, owner_id)
+    if owner is None or owner.kind != PrincipalType.ORG:
+        raise BadRequestException(
+            message=(
+                "MCP servers can only be created in an organization context; "
+                "set X-Organization-Id to the owning organization"
+            )
+        )
+
+
 async def _visible_server(
     session: AsyncSession, ctx: TenantContext, server_id: int
 ) -> McpServer:
@@ -551,6 +577,26 @@ def _manages_server(ctx: TenantContext, server: McpServer) -> bool:
         and server.owner_principal_id == ctx.current_principal_id
         and ctx.org_role == OrgRole.OWNER
     )
+
+
+async def _management_server(
+    session: AsyncSession, ctx: TenantContext, server_id: int
+) -> McpServer:
+    """A server on the management view only: the owning Org's OWNER or a
+    platform admin.
+
+    The consumption rule has no say here. A consumer's single-server read is
+    ``/my-mcp-servers/{id}``, which projects the narrow consumption shape;
+    admitting a consumer to a management read would hand a caller from another
+    Org the upstream address and the governance policy.
+    """
+    server = await McpServer.one_by_id(session, server_id)
+    if server is None or not _manages_server(ctx, server):
+        raise NotFoundException(message=f"MCP server {server_id} not found")
+    assert_resource_visible(
+        ctx, server, not_found_message=f"MCP server {server_id} not found"
+    )
+    return server
 
 
 async def _matches_consumption_rule(
@@ -591,7 +637,8 @@ async def _readable_server(
     response_model_exclude_none=True,
 )
 async def get_mcp_server(session: SessionDep, ctx: TenantContextDep, id: int):
-    server = await _readable_server(session, ctx, id)
+    """The management view of one server; consumers read ``/my-mcp-servers/{id}``."""
+    server = await _management_server(session, ctx, id)
     owner_names = await _owner_names(session, {server.owner_principal_id})
     return _to_public(server, owner_names)
 
@@ -647,6 +694,12 @@ async def update_mcp_server(
                     "credentials; a masked secret cannot be reused at a new address"
                 )
             )
+        if "endpoint_url" in input.model_fields_set:
+            # Same policy as create: the new address is where the gateway will
+            # send the caller's traffic, so it is checked before it is stored.
+            refusal = await registration_refusal(input.endpoint_url)
+            if refusal is not None:
+                raise BadRequestException(message=refusal)
         # slug is deliberately absent from the update model: it is the public
         # path, so changing it would break every client that already points
         # at the server. Renaming means delete and recreate.
@@ -902,7 +955,11 @@ async def _builtin_call(
     }
 
 
-@router.post("/{id}/tools/discover", response_model=McpToolsDiscoverResult)
+@router.post(
+    "/{id}/tools/discover",
+    response_model=McpToolsDiscoverResult,
+    dependencies=_write_gate,
+)
 async def discover_mcp_server_tools(
     session: SessionDep, ctx: TenantContextDep, id: int, request: Request
 ):
@@ -912,9 +969,12 @@ async def discover_mcp_server_tools(
     30-second in-memory cache keeps it from becoming a probe loop. A failed
     attempt is a 200 with ``status=Error`` so the page can show it inline with
     a retry, not an error toast over an empty panel. Audited: it connects to
-    the upstream with the platform's credentials.
+    the upstream with the platform's credentials, which is why it is gated
+    like ``/probe`` -- an Org member with no management role has no reason to
+    make the platform dial the upstream, or to read the connection-level
+    diagnostics a failure carries.
     """
-    server = await _readable_server(session, ctx, id)
+    server = await _visible_server(session, ctx, id)
     with ManagementAudit(ctx, "mcp_server.discover_tools", request, id) as audit:
         audit.bind_owner(server)
         if server.builtin:

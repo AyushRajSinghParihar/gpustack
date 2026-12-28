@@ -1,7 +1,8 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from kubernetes.client.rest import ApiException
 
 from gpustack.config.config import GatewayPluginEntry
 from gpustack.gateway import (
@@ -18,6 +19,7 @@ from gpustack.gateway.utils import (
     MCP_HUB_PATH,
     _is_higress_annotation,
     default_mcp_bridge_name,
+    ensure_mcp_server_ingress,
     generate_mcp_server_ingress,
     mcp_server_ingress_names_for_plugins,
     mcp_server_public_path,
@@ -26,6 +28,7 @@ from gpustack.gateway.utils import (
     mcp_server_upstream_path,
 )
 from gpustack.schemas.model_routes import AccessPolicyEnum
+from gpustack.server.bus import EventType
 from gpustack.server.gateway_auth_reconciler import (
     RouteRule,
     build_skippable_routes,
@@ -429,6 +432,36 @@ def test_an_empty_mcp_family_is_not_rendered():
 
 def test_the_registry_name_is_the_ingress_name():
     assert mcp_server_registry_name(7) == "mcp-server-7"
+
+
+@pytest.mark.asyncio
+async def test_an_ingress_read_failure_is_surfaced_not_swallowed():
+    """A non-404 read failure (RBAC, an unavailable API server) leaves the
+    route's real state unknown. Returning normally would let the reconcile
+    mark the server Ready over an Ingress that was never written, so the error
+    has to reach the controller, which records it and retries."""
+    api = MagicMock()
+    api.read_namespaced_ingress = AsyncMock(
+        side_effect=ApiException(status=403, reason="Forbidden")
+    )
+    server = _server()
+
+    # The retry wrapper is bypassed so the raise reaches the caller at once
+    # instead of after its backoff; what is under test is that it raises.
+    with pytest.raises(ApiException):
+        await ensure_mcp_server_ingress.__wrapped__(
+            ingress_name="mcp-server-7",
+            ingress_class_name="higress",
+            namespace="default",
+            server=server,
+            public_path="/mcp/default/docs",
+            registry=mcp_server_registry(server),
+            event_type=EventType.UPDATED,
+            networking_api=api,
+        )
+
+    assert not api.create_namespaced_ingress.called
+    assert not api.replace_namespaced_ingress.called
 
 
 @pytest.mark.asyncio

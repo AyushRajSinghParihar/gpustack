@@ -380,14 +380,15 @@ async def test_management_list_is_unchanged_for_owners_and_admins(session, monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "ctx_factory,slug,management_status,consumption_status",
+    "ctx_factory,slug,management_status,consumption_status,discover_status,"
+    "config_status",
     [
-        (_member_ctx, "hidden", 404, 404),
-        (_outsider_ctx, "hidden", 404, 404),
-        (_member_ctx, "granted", 200, 200),
-        (_owner_ctx, "hidden", 200, 404),
-        (_admin_all_ctx, "hidden", 200, 200),
-        (_admin_act_as_ctx, "hidden", 200, 404),
+        (_member_ctx, "hidden", 404, 404, 403, 404),
+        (_outsider_ctx, "hidden", 404, 404, 403, 404),
+        (_member_ctx, "granted", 404, 200, 403, 200),
+        (_owner_ctx, "hidden", 200, 404, 200, 200),
+        (_admin_all_ctx, "hidden", 200, 200, 200, 200),
+        (_admin_act_as_ctx, "hidden", 200, 404, 200, 200),
     ],
     ids=[
         "member-without-grant",
@@ -399,8 +400,23 @@ async def test_management_list_is_unchanged_for_owners_and_admins(session, monke
     ],
 )
 async def test_management_reads_and_consumption_detail(
-    app, session, monkeypatch, ctx_factory, slug, management_status, consumption_status
+    app,
+    session,
+    monkeypatch,
+    ctx_factory,
+    slug,
+    management_status,
+    consumption_status,
+    discover_status,
+    config_status,
 ):
+    """The single-server reads follow the two views. The detail is a
+    management read (owning Org's OWNER or a platform admin) and the live
+    discover is OWNER-gated like ``/probe`` because it dials the upstream with
+    the stored credential; a consumer's single-server read is the narrow
+    ``/my-mcp-servers/{id}`` projection, so a grant admits a member there and
+    nowhere else on these routes. The client config stays on the consumption
+    rule, which is what a consumer needs to connect."""
     hidden = await _add(session, _server("hidden", AccessPolicyEnum.ALLOWED_PRINCIPALS))
     granted = await _add(
         session, _server("granted", AccessPolicyEnum.ALLOWED_PRINCIPALS)
@@ -417,16 +433,16 @@ async def test_management_reads_and_consumption_detail(
 
     async with _client(app, session, ctx_factory()) as client:
         detail = await client.get(f"/mcp-servers/{server.id}")
-        tools = await client.post(f"/mcp-servers/{server.id}/tools/discover")
+        discovered = await client.post(f"/mcp-servers/{server.id}/tools/discover")
         config = await client.get(f"/mcp-servers/{server.id}/client-config")
         mine = await client.get(f"/my-mcp-servers/{server.id}")
 
     assert detail.status_code == management_status
-    assert tools.status_code == management_status
-    assert config.status_code == management_status
+    assert config.status_code == config_status
+    assert discovered.status_code == discover_status
     assert mine.status_code == consumption_status
 
-    if management_status == 200:
+    if discover_status == 200:
         discover.assert_awaited_once()
     else:
         discover.assert_not_awaited()
@@ -803,14 +819,15 @@ async def test_probe_and_discover_are_audited(app, session, monkeypatch, caplog)
         ),
     )
 
-    async with _client(app, session, _member_ctx()) as client:
-        discover = await client.post(f"/mcp-servers/{server.id}/tools/discover")
     async with _client(app, session, _owner_ctx()) as client:
+        discover = await client.post(f"/mcp-servers/{server.id}/tools/discover")
         probe = await client.post(
             "/mcp-servers/probe",
             json={"endpoint_url": "https://mcp.example.com/mcp"},
         )
 
+    # Both dial the upstream with the platform's credential and are audited
+    # alike; both are OWNER-gated for the same reason.
     assert discover.status_code == probe.status_code == 200
     actions = [
         json.loads(record.getMessage())["action"]
