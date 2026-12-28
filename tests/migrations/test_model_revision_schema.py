@@ -268,7 +268,7 @@ def v24_migration_config(url=None):
     return config
 
 
-def test_v24_uses_one_revision_after_monitoring():
+def test_the_revision_graph_has_a_single_head():
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
@@ -357,7 +357,29 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     # table: NOT NULL with a default, like the policy. Covered on its own in
     # test_request_priority_migration.
     default_column = ("request_priority_classes", "is_default")
-    assert columns == existing_columns | set(expected) | usage_columns | {
+    # MCP tool-call usage shares the usage tables: a NOT NULL ``call_type``
+    # defaulting to ``model`` plus nullable MCP dimensions, on the rollup and
+    # both per-request tables. Covered on their own in
+    # test_mcp_usage_columns_migration.
+    mcp_usage_columns = {
+        ("model_usages", column)
+        for column in ("call_type", "mcp_server_id", "tool_name")
+    } | {
+        (table, column)
+        for table in ("model_usage_details", "model_usage_details_archive")
+        for column in (
+            "call_type",
+            "mcp_server_id",
+            "tool_name",
+            "mcp_session_id",
+            "input_bytes",
+            "output_bytes",
+            "mcp_error",
+        )
+    }
+    assert columns == existing_columns | set(
+        expected
+    ) | usage_columns | mcp_usage_columns | {
         policy_column,
         default_column,
     }
@@ -399,7 +421,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
     assert dropped == (
         {(table, column) for (table, column) in expected}
         - {("api_keys", "request_priority")}
-    ) | set(usage_columns) | {policy_column}
+    ) | set(usage_columns) | mcp_usage_columns | {policy_column}
 
 
 def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path):

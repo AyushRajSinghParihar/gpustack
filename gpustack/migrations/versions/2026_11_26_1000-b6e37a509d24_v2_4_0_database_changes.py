@@ -121,6 +121,18 @@ Bundles the pre-release schema changes for v2.4.0:
 14. ``metrics_configs``: shared custom metrics mapping configuration stored as
     a singleton row so every Server instance reads and writes the same values.
 
+15. MCP server management: ``mcp_servers`` (registration with a spec ``state``
+    of disabled / enabled / direct and a projected ``status``), its
+    ``mcp_server_principals`` grants, the governed ``mcp_tools`` catalog and
+    ``mcp_tool_principals`` grants. MCP ``tools/call`` usage shares the model
+    usage tables: ``call_type`` (NOT NULL, default ``model``) plus nullable MCP
+    dimensions on ``model_usages`` and both per-request tables, and the
+    ``MCP_TOOL_CALL`` label on the ``operation`` enum. These land in their final
+    shape directly; the intra-release revisions that first added an ``enabled``
+    switch, a ``published`` tool flag, ``display_name`` and ``upstream_path``
+    and then dropped them are folded in here, so a fresh install never carries
+    the transient columns.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -142,6 +154,7 @@ from gpustack.migrations.utils import (
     is_opengauss,
     table_exists,
 )
+import gpustack.utils.sql_enum as sql_enum
 from gpustack.schemas.stmt import worker_after_drop_view_stmt_postgres
 
 revision: str = 'b6e37a509d24'
@@ -373,6 +386,300 @@ def _downgrade_dashboard_usage() -> None:
         op.drop_column('model_usages', 'cluster_id')
 
 
+_MCP_SERVERS = 'mcp_servers'
+_MCP_SERVER_PRINCIPALS = 'mcp_server_principals'
+
+
+def _upgrade_mcp_server_tables() -> None:
+    """MCP server registration and its per-principal grants.
+
+    Two tables because the grants are evaluated on the server: they are not
+    published to the edge, so they have nowhere else to live.
+    """
+    if not table_exists(_MCP_SERVERS):
+        op.create_table(
+            _MCP_SERVERS,
+            sa.Column(
+                'created_at', gpustack.schemas.common.UTCDateTime(), nullable=False
+            ),
+            sa.Column(
+                'updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False
+            ),
+            sa.Column(
+                'deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True
+            ),
+            sa.Column('name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=False),
+            sa.Column('transport', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('description', sa.Text(), nullable=True),
+            sa.Column('endpoint_url', sa.Text(), nullable=False),
+            sa.Column('auth', sa.JSON(), nullable=True),
+            sa.Column(
+                'access_policy', sqlmodel.sql.sqltypes.AutoString(), nullable=False
+            ),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=False),
+            # spec.state carries the operator's intent in one value: disabled
+            # (no route, no hub), enabled (route and hub), direct (route only).
+            sa.Column(
+                'state',
+                sqlmodel.sql.sqltypes.AutoString(),
+                nullable=False,
+                server_default='enabled',
+            ),
+            # status is the observed projection of the spec and the last sync.
+            sa.Column(
+                'status',
+                sqlmodel.sql.sqltypes.AutoString(),
+                nullable=False,
+                server_default='NotSynced',
+            ),
+            sa.Column(
+                'status_reason',
+                sqlmodel.sql.sqltypes.AutoString(length=64),
+                nullable=True,
+            ),
+            sa.Column('status_message', sa.Text(), nullable=True),
+            sa.Column(
+                'last_synced_at', gpustack.schemas.common.UTCDateTime(), nullable=True
+            ),
+            sa.Column('builtin', sa.Boolean(), nullable=False, server_default='false'),
+            sa.Column(
+                'session_required', sa.Boolean(), nullable=False, server_default=sa.false()
+            ),
+            sa.Column(
+                'protocol_version',
+                sqlmodel.sql.sqltypes.AutoString(length=64),
+                nullable=True,
+            ),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.Column('slug', sqlmodel.sql.sqltypes.AutoString(length=63), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+            sa.ForeignKeyConstraint(
+                ['owner_principal_id'], ['principals.id'], ondelete='CASCADE'
+            ),
+            sa.UniqueConstraint(
+                'owner_principal_id', 'slug', name='uix_mcp_server_owner_slug'
+            ),
+        )
+        op.create_index(
+            op.f('ix_mcp_servers_slug'), _MCP_SERVERS, ['slug'], unique=False
+        )
+        op.create_index(
+            op.f('ix_mcp_servers_owner_principal_id'),
+            _MCP_SERVERS,
+            ['owner_principal_id'],
+            unique=False,
+        )
+        op.create_index(
+            op.f('ix_mcp_servers_state'), _MCP_SERVERS, ['state'], unique=False
+        )
+
+    if not table_exists(_MCP_SERVER_PRINCIPALS):
+        op.create_table(
+            _MCP_SERVER_PRINCIPALS,
+            sa.Column(
+                'created_at', gpustack.schemas.common.UTCDateTime(), nullable=False
+            ),
+            sa.Column(
+                'updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False
+            ),
+            sa.Column(
+                'deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True
+            ),
+            sa.Column('mcp_server_id', sa.Integer(), nullable=False),
+            sa.Column('principal_id', sa.Integer(), nullable=False),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+            sa.ForeignKeyConstraint(
+                ['mcp_server_id'], ['mcp_servers.id'], ondelete='CASCADE'
+            ),
+            sa.ForeignKeyConstraint(
+                ['principal_id'], ['principals.id'], ondelete='CASCADE'
+            ),
+            sa.UniqueConstraint(
+                'mcp_server_id', 'principal_id', name='uix_mcp_server_principal'
+            ),
+        )
+        op.create_index(
+            op.f('ix_mcp_server_principals_mcp_server_id'),
+            _MCP_SERVER_PRINCIPALS,
+            ['mcp_server_id'],
+            unique=False,
+        )
+
+
+def _downgrade_mcp_server_tables() -> None:
+    # Grants first: their rows reference the server table.
+    if table_exists(_MCP_SERVER_PRINCIPALS):
+        op.drop_index(
+            op.f('ix_mcp_server_principals_mcp_server_id'),
+            table_name=_MCP_SERVER_PRINCIPALS,
+        )
+        op.drop_table(_MCP_SERVER_PRINCIPALS)
+    if table_exists(_MCP_SERVERS):
+        op.drop_index(op.f('ix_mcp_servers_state'), table_name=_MCP_SERVERS)
+        op.drop_index(
+            op.f('ix_mcp_servers_owner_principal_id'), table_name=_MCP_SERVERS
+        )
+        op.drop_index(op.f('ix_mcp_servers_slug'), table_name=_MCP_SERVERS)
+        op.drop_table(_MCP_SERVERS)
+
+
+_MCP_TOOLS = 'mcp_tools'
+_MCP_TOOL_PRINCIPALS = 'mcp_tool_principals'
+
+# ``operation`` is an OperationEnum column on all three usage tables. SQLModel
+# stores the member NAME, so the MCP label is the upper-case ``MCP_TOOL_CALL``.
+# PostgreSQL (and openGauss, which rides the postgresql dialect) share one
+# ``operationenum`` type across the tables; MySQL inlines the enum per column.
+_MCP_OPERATION_ENUM_NAME = 'operationenum'
+_MCP_OPERATION = 'MCP_TOOL_CALL'
+_MCP_OPERATION_TABLES = {
+    'model_usages': 'operation',
+    'model_usage_details': 'operation',
+    'model_usage_details_archive': 'operation',
+}
+
+# MCP ``tools/call`` reports share the usage tables with model traffic.
+# ``call_type`` is NOT NULL and defaults to ``model`` so every row written
+# before the column keeps reading as a model call; the MCP dimensions are
+# nullable and stay NULL on model rows. The two per-request tables take the
+# same columns in the same order because the archiver's bulk
+# ``INSERT ... SELECT`` requires identical layouts.
+_MCP_ROLLUP_COLUMNS = (
+    ('call_type', sa.Column('call_type', sa.String(32), nullable=False, server_default='model')),
+    ('mcp_server_id', sa.Column('mcp_server_id', sa.Integer(), nullable=True)),
+    ('tool_name', sa.Column('tool_name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True)),
+)
+
+_MCP_DETAIL_COLUMNS = (
+    ('call_type', sa.Column('call_type', sa.String(32), nullable=False, server_default='model')),
+    ('mcp_server_id', sa.Column('mcp_server_id', sa.Integer(), nullable=True)),
+    ('tool_name', sa.Column('tool_name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True)),
+    ('mcp_session_id', sa.Column('mcp_session_id', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True)),
+    ('input_bytes', sa.Column('input_bytes', sa.BigInteger(), nullable=True)),
+    ('output_bytes', sa.Column('output_bytes', sa.BigInteger(), nullable=True)),
+    ('mcp_error', sa.Column('mcp_error', sa.Boolean(), nullable=True)),
+)
+
+
+def _add_mcp_operation_value() -> None:
+    """Teach the ``operation`` enum the MCP tool-call label.
+
+    Without it the rollup's ``SELECT ... WHERE operation = 'MCP_TOOL_CALL'``
+    fails on PostgreSQL with ``invalid input value for enum operationenum``.
+    The add is guarded so replaying the step is a no-op. ``ALTER TYPE ... ADD
+    VALUE`` cannot run inside a transaction on openGauss (and PostgreSQL < 12),
+    so it runs in an autocommit block; the pg_enum probe stays in the
+    transaction.
+    """
+    conn = op.get_bind()
+    if conn.dialect.name == 'postgresql':
+        present = conn.execute(
+            sa.text(
+                "SELECT 1 FROM pg_enum e "
+                "JOIN pg_type t ON e.enumtypid = t.oid "
+                "WHERE t.typname = :type_name AND e.enumlabel = :label"
+            ),
+            {'type_name': _MCP_OPERATION_ENUM_NAME, 'label': _MCP_OPERATION},
+        ).first()
+        if present is None:
+            with op.get_context().autocommit_block():
+                conn.execute(
+                    sa.text(
+                        f"ALTER TYPE {_MCP_OPERATION_ENUM_NAME} "
+                        f"ADD VALUE '{_MCP_OPERATION}'"
+                    )
+                )
+    elif conn.dialect.name == 'mysql':
+        sql_enum.add_mysql_enum_values(_MCP_OPERATION_TABLES, _MCP_OPERATION)
+
+
+def _upgrade_mcp_usage_columns() -> None:
+    if table_exists('model_usages'):
+        for name, column in _MCP_ROLLUP_COLUMNS:
+            if not column_exists('model_usages', name):
+                op.add_column('model_usages', column)
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name):
+            continue
+        for name, column in _MCP_DETAIL_COLUMNS:
+            if not column_exists(table_name, name):
+                op.add_column(table_name, column)
+
+
+def _downgrade_mcp_usage_columns() -> None:
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name):
+            continue
+        for name, _ in reversed(_MCP_DETAIL_COLUMNS):
+            if column_exists(table_name, name):
+                op.drop_column(table_name, name)
+    if table_exists('model_usages'):
+        for name, _ in reversed(_MCP_ROLLUP_COLUMNS):
+            if column_exists('model_usages', name):
+                op.drop_column('model_usages', name)
+
+
+def _upgrade_mcp_tool_tables() -> None:
+    """The governed tool catalog and its per-principal grants.
+
+    A discovered tool lands enabled; the provider's policy already decides who
+    can call it. ``access_policy`` is nullable so NULL inherits the provider's
+    policy. Hub visibility lives on the server (``state``), not on the tool.
+    """
+    if not table_exists(_MCP_TOOLS):
+        op.create_table(
+            _MCP_TOOLS,
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('mcp_server_id', sa.Integer(), nullable=False),
+            sa.Column('name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=False),
+            sa.Column('display_name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True),
+            sa.Column('description', sa.Text(), nullable=True),
+            sa.Column('input_schema', sa.JSON(), nullable=True),
+            sa.Column('annotations', sa.JSON(), nullable=True),
+            sa.Column('enabled', sa.Boolean(), nullable=False),
+            # Nullable varchar like mcp_servers.access_policy: NULL inherits.
+            sa.Column('access_policy', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+            sa.Column('schema_hash', sqlmodel.sql.sqltypes.AutoString(length=64), nullable=True),
+            sa.Column('last_seen_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+            sa.ForeignKeyConstraint(['mcp_server_id'], ['mcp_servers.id'], ondelete='CASCADE'),
+            sa.UniqueConstraint('mcp_server_id', 'name', name='uix_mcp_tool_server_name'),
+        )
+        op.create_index(op.f('ix_mcp_tools_mcp_server_id'), _MCP_TOOLS, ['mcp_server_id'], unique=False)
+        op.create_index(op.f('ix_mcp_tools_enabled'), _MCP_TOOLS, ['enabled'], unique=False)
+
+    if not table_exists(_MCP_TOOL_PRINCIPALS):
+        op.create_table(
+            _MCP_TOOL_PRINCIPALS,
+            sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('tool_id', sa.Integer(), nullable=False),
+            sa.Column('principal_id', sa.Integer(), nullable=False),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+            sa.ForeignKeyConstraint(['tool_id'], ['mcp_tools.id'], ondelete='CASCADE'),
+            sa.ForeignKeyConstraint(['principal_id'], ['principals.id'], ondelete='CASCADE'),
+            sa.UniqueConstraint('tool_id', 'principal_id', name='uix_mcp_tool_principal'),
+        )
+        op.create_index(op.f('ix_mcp_tool_principals_tool_id'), _MCP_TOOL_PRINCIPALS, ['tool_id'], unique=False)
+
+
+def _downgrade_mcp_tool_tables() -> None:
+    # Grants first: their rows reference the tool table.
+    if table_exists(_MCP_TOOL_PRINCIPALS):
+        op.drop_index(op.f('ix_mcp_tool_principals_tool_id'), table_name=_MCP_TOOL_PRINCIPALS)
+        op.drop_table(_MCP_TOOL_PRINCIPALS)
+    if table_exists(_MCP_TOOLS):
+        op.drop_index(op.f('ix_mcp_tools_enabled'), table_name=_MCP_TOOLS)
+        op.drop_index(op.f('ix_mcp_tools_mcp_server_id'), table_name=_MCP_TOOLS)
+        op.drop_table(_MCP_TOOLS)
+
+
 def upgrade() -> None:
     """Every step checks for its own objects first.
 
@@ -456,6 +763,11 @@ def upgrade() -> None:
             sa.Column(PAYLOAD_HASH, sqlmodel.sql.sqltypes.AutoString(), nullable=True),
         )
 
+    _upgrade_mcp_server_tables()
+    _upgrade_mcp_tool_tables()
+    _upgrade_mcp_usage_columns()
+    if table_exists('model_usages'):
+        _add_mcp_operation_value()
     _upgrade_revoked_sessions()
     _upgrade_metrics_config()
 
@@ -703,6 +1015,12 @@ def _downgrade_request_priority_mode() -> None:
 def downgrade() -> None:
     _downgrade_metrics_config()
     _downgrade_revoked_sessions()
+    # The MCP_TOOL_CALL enum label is left in place: operationenum is a single
+    # shared type on PostgreSQL, so dropping it would mean recreating the type
+    # and rewriting every column that uses it. An unused label is harmless.
+    _downgrade_mcp_usage_columns()
+    _downgrade_mcp_tool_tables()
+    _downgrade_mcp_server_tables()
 
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
         op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
