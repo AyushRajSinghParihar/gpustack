@@ -39,6 +39,7 @@ from gpustack.gateway import (
 )
 from gpustack.gateway.ext_auth import ext_auth_override
 from gpustack.gateway.utils import (
+    MCP_HUB_PATH,
     async_video_regexes,
     fallback_ingress_name,
     model_route_ingress_name,
@@ -296,6 +297,7 @@ class TestSupportedPlugins:
             "ai-statistics",
             "gpustack-ext-auth",
             "gpustack-generic-proxy-router",
+            "gpustack-mcp-provider",
             # the standalone model-mapper module was folded into gpustack-lb
             # (the context role reuses its CR name and behaviour), and the lb
             # capability band ships as separate modules.
@@ -342,7 +344,8 @@ class TestExtAuthPlugin:
         _, spec = self._build(namespace="default", gateway_namespace="higress-system")
         assert spec.defaultConfigDisable is False
         assert spec.defaultConfig["route_match_regexes"] == [
-            r"^default/ai\-route\-route\-"
+            r"^default/ai\-route\-route\-",
+            r"^default/mcp\-server\-",
         ]
         # No hand-written _rules_ anywhere: it cannot coexist with matchRules,
         # which the controller overwrites it with as soon as they are non-empty.
@@ -352,7 +355,10 @@ class TestExtAuthPlugin:
         _, spec = self._build(
             namespace="higress-system", gateway_namespace="higress-system"
         )
-        assert spec.defaultConfig["route_match_regexes"] == [r"^ai\-route\-route\-"]
+        assert spec.defaultConfig["route_match_regexes"] == [
+            r"^ai\-route\-route\-",
+            r"^mcp\-server\-",
+        ]
 
     def test_access_policy_never_appears_globally(self):
         """In defaultConfig it would declare every route public -- the exact
@@ -780,6 +786,24 @@ class TestGenericProxyRouterVideo:
             fallback_ingress_name(model_route_ingress_name(12)),
         )
 
+    def test_the_mcp_block_is_deployment_level_and_hub_path_only(self):
+        # The router parses one deployment-level config, so a match rule
+        # would not inherit aliasNameMapping / videoRegexes / tokenEstimation.
+        # Keeping mcp in defaultConfig leaves those keys intact, and its exact
+        # hub path is what keeps it off every other route.
+        spec = self._spec()
+        assert spec.matchRules == []
+        assert spec.defaultConfig["mcp"] == {
+            "enabled": True,
+            "hubPath": MCP_HUB_PATH,
+            "providerPathPrefix": "/mcp/default/",
+        }
+        assert spec.defaultConfig["aliasNameMapping"] == {}
+        assert spec.defaultConfig["videoRegexes"] == async_video_regexes
+        assert spec.defaultConfig["videoIdRewriteOnRouteNamePrefix"] == [
+            model_route_ingress_prefix
+        ]
+
     def test_video_paths_are_body_driven_too(self):
         # The create has no regex: it is an ordinary model request whose
         # body names the route, which is what ``enableOnPathSuffix`` gates.
@@ -820,6 +844,20 @@ class TestGenericProxyRouterOverride:
         # route's contextTokens / hasImage group works with nothing set here.
         # The block is only for tuning or turning it off.
         assert "tokenEstimation" not in self._default_config({})
+
+    def test_the_mcp_block_keeps_the_operator_token_estimation(self):
+        # Both keys live in the one deployment-level config, so a match rule
+        # cannot drop one while carrying the other.
+        cfg = make_cfg(
+            "http://127.0.0.1:30080",
+            {self.ROUTER: {"config": {"tokenEstimation": {"encoding": "o200k_base"}}}},
+        )
+
+        spec = generic_proxy_router_plugin(cfg=cfg)[1]
+
+        assert spec.matchRules == []
+        assert spec.defaultConfig["mcp"]["hubPath"] == MCP_HUB_PATH
+        assert spec.defaultConfig["tokenEstimation"] == {"encoding": "o200k_base"}
 
     def test_an_empty_block_is_the_plugin_default_spelt_out(self):
         # Renders as {}, which the plugin reads the same as absent: on with

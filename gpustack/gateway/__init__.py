@@ -3,6 +3,7 @@ import asyncio
 import base64
 import os
 import logging
+import re
 import yaml
 import copy
 from functools import partial
@@ -42,6 +43,7 @@ from gpustack.gateway.utils import (
     async_video_regexes,
     default_mcp_bridge_name,
     MCP_BRIDGE_KIND,
+    MCP_HUB_PATH,
     model_route_ingress_prefix,
     openai_model_prefixes,
     anthropic_model_exact,
@@ -53,6 +55,7 @@ from gpustack.gateway.utils import (
     get_default_mcpbridge_ref,
     hold_shared_object_lock,
     ensure_wasm_plugin,
+    mcp_registry_port,
     router_header_key,
     gpustack_original_path_header,
     gpustack_fallback_path_header,
@@ -62,13 +65,12 @@ from gpustack.gateway.ext_auth import (
     ext_auth_init_spec_diff,
     ext_auth_resource_name,
     ext_auth_spec,
+    mcp_server_prefix,
 )
 from gpustack.gateway.plugins import plugin_entry, plugin_spec_overrides
 from gpustack.routes.plugins import route_plugins
 
 logger = logging.getLogger(__name__)
-
-mcp_registry_port = 80
 
 # The caller identity every Higress plugin agrees on by constant, ext-auth
 # included. Named here because two plugins below have to spell it identically:
@@ -362,12 +364,83 @@ def _without_registries(
     return [r for r in registries if r.name not in names]
 
 
+def generate_mirror_ingress(
+    cfg: Config,
+    registry: McpBridgeRegistry,
+    hostname: Optional[str],
+    tls_secret_name: Optional[str],
+) -> k8s_client.V1Ingress:
+    """The control-plane mirror Ingress.
+
+    The root path is the control-plane catch-all. The exact MCP hub path sits
+    beside it and points at the same server destination, so the hub route
+    carries the mirror Ingress's name rather than an MCP server's.
+    """
+    gateway_namespace = cfg.gateway_namespace
+    ingress_name = envs.GATEWAY_MIRROR_INGRESS_NAME
+    mirror_backend = k8s_client.V1IngressBackend(resource=get_default_mcpbridge_ref())
+    expected_rule = k8s_client.V1IngressRule(
+        http=k8s_client.V1HTTPIngressRuleValue(
+            paths=[
+                # The aggregate MCP hub is served by the control plane at an
+                # exact path on the same mirror Ingress. Both spellings are
+                # exact so the control-plane catch-all below keeps everything
+                # else.
+                k8s_client.V1HTTPIngressPath(
+                    path=MCP_HUB_PATH,
+                    path_type="Exact",
+                    backend=mirror_backend,
+                ),
+                k8s_client.V1HTTPIngressPath(
+                    path=f"{MCP_HUB_PATH}/",
+                    path_type="Exact",
+                    backend=mirror_backend,
+                ),
+                k8s_client.V1HTTPIngressPath(
+                    path="/",
+                    path_type="Prefix",
+                    backend=mirror_backend,
+                ),
+            ]
+        ),
+    )
+
+    expected_ingress = k8s_client.V1Ingress(
+        metadata=k8s_client.V1ObjectMeta(
+            name=ingress_name,
+            namespace=gateway_namespace,
+            annotations={
+                "higress.io/destination": f"{registry.get_service_name_with_port()}",
+                "higress.io/ignore-path-case": "false",
+                **gateway_tls_annotations(),
+            },
+            labels=managed_labels,
+        ),
+        spec=k8s_client.V1IngressSpec(
+            ingress_class_name=cfg.gateway_ingress_class,
+            rules=[expected_rule],
+        ),
+    )
+    if tls_secret_name is not None:
+        expected_ingress.spec.tls = [
+            k8s_client.V1IngressTLS(
+                hosts=[hostname] if hostname is not None else None,
+                secret_name=tls_secret_name,
+            )
+        ]
+    if hostname is not None:
+        host_rule = copy.deepcopy(expected_rule)
+        host_rule.host = hostname
+        expected_ingress.spec.rules.append(host_rule)
+    return expected_ingress
+
+
 async def ensure_ingress_resources(cfg: Config, api_client: k8s_client.ApiClient):
     """
     Ensure the ingress resources to route traffic to mcpbridge are created.
     """
-    network_v1_client = k8s_client.NetworkingV1Api(api_client=api_client)
     ingress_name = envs.GATEWAY_MIRROR_INGRESS_NAME
+    network_v1_client = k8s_client.NetworkingV1Api(api_client=api_client)
     await _ensure_gateway_ingress(
         cfg, network_v1_client, ingress_name, get_gpustack_higress_registry(cfg=cfg)
     )
@@ -405,47 +478,57 @@ async def _ensure_gateway_ingress(
                 name=ingress_name, namespace=gateway_namespace
             )
         return
-    expected_rule = k8s_client.V1IngressRule(
-        http=k8s_client.V1HTTPIngressRuleValue(
-            paths=[
-                k8s_client.V1HTTPIngressPath(
-                    path=path,
-                    path_type="Prefix" if path == "/" else "Exact",
-                    backend=k8s_client.V1IngressBackend(
-                        resource=get_default_mcpbridge_ref()
-                    ),
+    if path == "/":
+        # The mirror Ingress is the one that also carries the exact MCP hub
+        # paths beside its root catch-all; the trace-ingest sibling keeps a
+        # single exact path.
+        expected_ingress = generate_mirror_ingress(
+            cfg=cfg,
+            registry=registry,
+            hostname=hostname,
+            tls_secret_name=tls_secret_name,
+        )
+    else:
+        expected_rule = k8s_client.V1IngressRule(
+            http=k8s_client.V1HTTPIngressRuleValue(
+                paths=[
+                    k8s_client.V1HTTPIngressPath(
+                        path=path,
+                        path_type="Exact",
+                        backend=k8s_client.V1IngressBackend(
+                            resource=get_default_mcpbridge_ref()
+                        ),
+                    )
+                ]
+            ),
+        )
+        expected_ingress = k8s_client.V1Ingress(
+            metadata=k8s_client.V1ObjectMeta(
+                name=ingress_name,
+                namespace=gateway_namespace,
+                annotations={
+                    "higress.io/destination": f"{registry.get_service_name_with_port()}",
+                    "higress.io/ignore-path-case": "false",
+                    **gateway_tls_annotations(),
+                },
+                labels=managed_labels,
+            ),
+            spec=k8s_client.V1IngressSpec(
+                ingress_class_name=cfg.gateway_ingress_class,
+                rules=[expected_rule],
+            ),
+        )
+        if tls_secret_name is not None:
+            expected_ingress.spec.tls = [
+                k8s_client.V1IngressTLS(
+                    hosts=[hostname] if hostname is not None else None,
+                    secret_name=tls_secret_name,
                 )
             ]
-        ),
-    )
-
-    expected_ingress = k8s_client.V1Ingress(
-        metadata=k8s_client.V1ObjectMeta(
-            name=ingress_name,
-            namespace=gateway_namespace,
-            annotations={
-                "higress.io/destination": f"{registry.get_service_name_with_port()}",
-                "higress.io/ignore-path-case": "false",
-                **gateway_tls_annotations(),
-            },
-            labels=managed_labels,
-        ),
-        spec=k8s_client.V1IngressSpec(
-            ingress_class_name=cfg.gateway_ingress_class,
-            rules=[expected_rule],
-        ),
-    )
-    if tls_secret_name is not None:
-        expected_ingress.spec.tls = [
-            k8s_client.V1IngressTLS(
-                hosts=[hostname] if hostname is not None else None,
-                secret_name=tls_secret_name,
-            )
-        ]
-    if hostname is not None:
-        host_rule = copy.deepcopy(expected_rule)
-        host_rule.host = hostname
-        expected_ingress.spec.rules.append(host_rule)
+        if hostname is not None:
+            host_rule = copy.deepcopy(expected_rule)
+            host_rule.host = hostname
+            expected_ingress.spec.rules.append(host_rule)
 
     if not ingress:
         await network_v1_client.create_namespaced_ingress(
@@ -695,13 +778,22 @@ def _transformer_base_req_rules() -> List[Dict[str, Any]]:
     ]
 
 
+def mirror_ingress_name_for_plugins(cfg: Config) -> str:
+    """The control-plane mirror Ingress as a WasmPlugin match rule names it.
+
+    Higress qualifies an Ingress name with ``<namespace>/`` when it lives
+    outside the gateway's own namespace, the same rule the per-server plugin
+    rules follow.
+    """
+    namespace = cfg.get_namespace()
+    prefix = "" if namespace == cfg.gateway_namespace else f"{namespace}/"
+    return f"{prefix}{envs.GATEWAY_MIRROR_INGRESS_NAME}"
+
+
 def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     resource_name = "gpustack-header-transformer"
     base_req_rules = _transformer_base_req_rules()
-    ingress_prefix = f"{cfg.get_namespace()}/"
-    if cfg.get_namespace() == cfg.gateway_namespace:
-        ingress_prefix = ""
-    mirror_ingress = f"{ingress_prefix}{envs.GATEWAY_MIRROR_INGRESS_NAME}"
+    mirror_ingress = mirror_ingress_name_for_plugins(cfg)
     expected_spec = WasmPluginSpec(
         defaultConfig={"reqRules": base_req_rules},
         defaultConfigDisable=False,
@@ -730,6 +822,51 @@ def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
         **plugin_spec_overrides("transformer", cfg=cfg),
     )
     return resource_name, expected_spec
+
+
+mcp_provider_name = "gpustack-mcp-provider"
+
+
+def mcp_provider_plugin(
+    cfg: Config,
+    rules: List[Tuple[str, Dict[str, Any], List[Dict[str, Any]]]],
+) -> WasmPluginSpec:
+    """The CR that lets the mcp-provider plugin execute MCP policy at the edge.
+
+    One WasmPlugin per gateway. The plugin is loaded on every route
+    (``defaultConfigDisable=False``) and scopes itself through the per-ingress
+    rules, which Higress renders into the plugin's own ``_match_route_`` table:
+    it injects credentials and enforces tool policy only on the listed
+    ``mcp-server-<id>`` routes and is inert everywhere else, so a model route
+    is never touched. Keeping the plugin resident rather than gating it behind
+    ``defaultConfigDisable`` is what makes the rules take effect — a disabled
+    plugin is not invoked at all, and the ingress match alone does not wake it.
+    ``route_match_regexes`` stays as a defence-in-depth gate covering the
+    per-server ingresses.
+
+    Each ingress rule layers that server's upstream auth and tool table over
+    the gate. ``tools`` is always rendered, even when empty: the plugin denies
+    a tool it cannot find, and absence is how a not-yet-approved tool reaches
+    the gateway.
+    """
+    return WasmPluginSpec(
+        defaultConfigDisable=False,
+        defaultConfig={
+            "route_match_regexes": [f"^{re.escape(mcp_server_prefix(cfg))}"],
+        },
+        failStrategy="FAIL_CLOSE",
+        matchRules=[
+            WasmPluginMatchRule(
+                ingress=[ingress_name],
+                configDisable=False,
+                config={"auth": auth, "tools": tools},
+            )
+            for ingress_name, auth, tools in rules
+        ],
+        phase="UNSPECIFIED_PHASE",
+        priority=115,
+        **plugin_spec_overrides(mcp_provider_name, cfg=cfg),
+    )
 
 
 class TokenEstimationOverride(BaseModel):
@@ -864,6 +1001,13 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     ``defaultConfigDisable``, since flipping that rewrites Envoy's filter
     chain and tears down every live connection.
 
+    The ``mcp`` block names the hub and provider paths for MCP method
+    routing. It lives in ``defaultConfig`` beside the router's other keys, so
+    a match rule never has to carry a second copy of the deployment-level
+    config; the block itself is gated on the exact hub path, so discovery
+    methods stay on the mirror route and a namespaced ``tools/call`` is
+    rewritten to its provider route.
+
     Runtime shape after two generic routes (id=1 "route-one", id=2 "route-two")
     have been reconciled:
 
@@ -913,6 +1057,15 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             "videoRegexes": [dict(rule) for rule in async_video_regexes],
             "videoIdRewriteOnRouteNamePrefix": [model_route_ingress_prefix],
             "aliasNameMapping": {},
+            # The MCP hub method router. It stays in the deployment-level
+            # config, where the router's other keys are, so a match rule
+            # never has to carry a second copy; the block's exact hub path is
+            # what keeps it off every other route.
+            "mcp": {
+                "enabled": True,
+                "hubPath": MCP_HUB_PATH,
+                "providerPathPrefix": "/mcp/default/",
+            },
             # The measurement behind the LB plugin's contextTokens / hasImage
             # group conditions; absent when the operator set nothing, which
             # leaves the plugin's defaults (and path-driven requests
@@ -1203,6 +1356,7 @@ def _spec_diff_for(
         )
     create_only = plugin_name in [
         gpustack_ai_proxy_name,
+        mcp_provider_name,
     ]
     return partial(spec_replace, expected_spec=plugin_spec, create_only=create_only)
 
@@ -1311,6 +1465,9 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
             model_pre_route_plugin(cfg=cfg),
         ]
         if cfg.server_role() != Config.ServerRole.WORKER:
+            plugin_list.append(
+                (mcp_provider_name, mcp_provider_plugin(cfg=cfg, rules=[]))
+            )
             plugin_list.append(transformer_plugin(cfg=cfg))
             plugin_list.append(token_usage_plugin(cfg=cfg))
         route_plugin_diffs = _append_route_plugin_entries(cfg, plugin_list)

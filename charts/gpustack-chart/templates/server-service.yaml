@@ -92,6 +92,22 @@ spec:
                 port:
                   number: {{ include "gpustack.traceIngestPort" . }}
           {{- end }}
+          # The aggregate MCP hub is served by the control plane. Both exact
+          # spellings keep the rest of the control plane on the catch-all below.
+          - backend:
+              service:
+                name: {{ .Release.Name }}-server-cluster-ip
+                port:
+                  number: {{ .Values.server.apiPort }}
+            path: /mcp-hub
+            pathType: Exact
+          - backend:
+              service:
+                name: {{ .Release.Name }}-server-cluster-ip
+                port:
+                  number: {{ .Values.server.apiPort }}
+            path: /mcp-hub/
+            pathType: Exact
           - backend:
               service:
                 name: {{ .Release.Name }}-server-cluster-ip

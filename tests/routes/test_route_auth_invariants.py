@@ -40,6 +40,7 @@ from gpustack.api.route_invariants import (
 )
 from gpustack.api.tenant import require_org_role, require_platform_admin
 from gpustack.config.config import Config
+from gpustack.gateway.utils import MCP_HUB_PATH
 from gpustack.routes import ui as ui_routes
 from gpustack.routes.routes import (
     CLUSTER_SYSTEM_ROUTES,
@@ -259,8 +260,10 @@ FASTAPI_DOCS_ROUTES: FrozenSet[RouteSignature] = frozenset(
 # outside api_router (OpenAPI docs, handler-authenticated /mcp, and UI static
 # asset mounts).
 SERVER_APP_BASE_DIRECT_ROUTES: FrozenSet[RouteSignature] = FASTAPI_DOCS_ROUTES | {
-    # Read-only MCP endpoint (authenticates every request inside assistant_mcp).
+    # The built-in assistant's own endpoint, self-authenticating per request.
     ("Route", "/mcp", ()),
+    # The aggregate MCP hub; authenticates every request inside McpHub.
+    ("Route", MCP_HUB_PATH, ()),
     # Static UI assets and SPA entrypoint mounted by gpustack.routes.ui.register.
     ("Mount", "/css", ()),
     ("Mount", "/js", ()),
@@ -594,7 +597,7 @@ def test_server_create_app_direct_routes_outside_api_router_are_auditable(
 
     with TestClient(app) as client:
         response = client.post(
-            "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            MCP_HUB_PATH, json={"jsonrpc": "2.0", "id": 1, "method": "ping"}
         )
     assert response.status_code == 401
 
