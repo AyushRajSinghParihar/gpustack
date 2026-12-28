@@ -877,7 +877,14 @@ class GatewayAuthReconciler:
         if event.type is EventType.DELETED:
             return True
         state = event_field(event.data, "state")
-        if state is not None and state == McpServerStateEnum.DISABLED:
+        if state is not None and (
+            state is McpServerStateEnum.DISABLED
+            or state
+            in (
+                McpServerStateEnum.DISABLED.value,
+                McpServerStateEnum.DISABLED.name,
+            )
+        ):
             return True
         applied = self._applied_route_policies
         if applied is None:

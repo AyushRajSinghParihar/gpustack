@@ -160,7 +160,11 @@ class McpServerController:
                     servers = await McpServer.all_by_fields(
                         session, fields={"deleted_at": None}
                     )
-                live_ids = {server.id for server in servers}
+                live_ids = {
+                    server.id
+                    for server in servers
+                    if server.state != McpServerStateEnum.DISABLED
+                }
                 await cleanup_mcp_server_ingresses(
                     namespace=self._config.get_namespace(),
                     expected_names=[

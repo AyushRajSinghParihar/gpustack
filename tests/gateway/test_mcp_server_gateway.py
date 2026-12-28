@@ -429,3 +429,31 @@ def test_an_empty_mcp_family_is_not_rendered():
 
 def test_the_registry_name_is_the_ingress_name():
     assert mcp_server_registry_name(7) == "mcp-server-7"
+
+
+@pytest.mark.asyncio
+async def test_registries_skip_builtin_and_disabled_servers(monkeypatch):
+    """The built-in assistant is reached through the gateway's mirror route, so
+    a registry rendered from its endpoint would point the bridge at the control
+    plane's own URL; a disabled server has no ingress to send traffic to its
+    registry. Neither belongs in the bridge, matching the controller."""
+    from gpustack.gateway import utils as gateway_utils
+    from gpustack.schemas.mcp_servers import McpServerStateEnum
+
+    captured = {}
+
+    async def _ensure(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(gateway_utils, "ensure_mcp_bridge", _ensure)
+    servers = [
+        _server(id=7),
+        _server(id=8, builtin=True),
+        _server(id=9, state=McpServerStateEnum.DISABLED),
+    ]
+
+    await gateway_utils.ensure_mcp_server_registries(
+        servers=servers, namespace="higress-system", higress_api=MagicMock()
+    )
+
+    assert captured["desired_registries"] == [mcp_server_registry(servers[0])]

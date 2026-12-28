@@ -236,6 +236,48 @@ async def test_orphan_cleanup_prunes_the_hub_ingress(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_orphan_cleanup_retires_a_disabled_servers_ingress(monkeypatch):
+    """A disabled server has no route, so its ingress is not in the expected
+    set: the resync prune retires it even when the disable event was lost or
+    the ingress delete failed, matching the registry and provider-rule steps."""
+    controller = _controller()
+    captured = {}
+
+    async def _cleanup(**kwargs):
+        captured.update(kwargs)
+
+    @asynccontextmanager
+    async def _fake_session():
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.async_session",
+        lambda: _fake_session(),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.cleanup_mcp_server_ingresses",
+        _cleanup,
+    )
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.McpServer.all_by_fields",
+        AsyncMock(
+            return_value=[
+                _server(id=7, state=McpServerStateEnum.ENABLED),
+                _server(id=8, state=McpServerStateEnum.DISABLED),
+            ]
+        ),
+    )
+    controller._ensure_registries = AsyncMock()
+    controller._ensure_mcp_provider_rules = AsyncMock()
+
+    await controller._cleanup_orphan_gateway_artifacts()
+
+    from gpustack.server.mcp_server_controller import mcp_server_ingress_name
+
+    assert captured["expected_names"] == [mcp_server_ingress_name(7)]
+
+
+@pytest.mark.asyncio
 async def test_a_disabled_server_is_cleaned_up_and_marked_disabled(monkeypatch):
     """Disabling removes the route and the hub entry, and the observed status
     follows the spec rather than the last sync."""

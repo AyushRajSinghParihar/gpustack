@@ -34,6 +34,8 @@ from gpustack.schemas.mcp_servers import (
     McpServerPrincipalLink,
     McpServerStateEnum,
     McpServerStatusEnum,
+    McpTool,
+    McpToolPrincipalLink,
 )
 from gpustack.schemas.model_routes import AccessPolicyEnum
 from gpustack.schemas.principals import (
@@ -122,6 +124,25 @@ async def _grant(session: AsyncSession, server_id: int, principal_id: int):
     )
 
 
+async def _tool(
+    session: AsyncSession,
+    server_id: int,
+    name: str = "lookup",
+    *,
+    enabled: bool = True,
+    access_policy: Optional[AccessPolicyEnum] = None,
+) -> McpTool:
+    return await _add(
+        session,
+        McpTool(
+            mcp_server_id=server_id,
+            name=name,
+            enabled=enabled,
+            access_policy=access_policy,
+        ),
+    )
+
+
 async def _seed_principals(session: AsyncSession) -> None:
     session.add_all(
         [
@@ -187,6 +208,8 @@ async def session():
                 PrincipalMembership.__table__,
                 McpServer.__table__,
                 McpServerPrincipalLink.__table__,
+                McpTool.__table__,
+                McpToolPrincipalLink.__table__,
             ],
         )
     async with AsyncSession(engine, expire_on_commit=False) as s:
@@ -588,6 +611,7 @@ async def test_tool_call_follows_the_consumption_predicate(
     app, session, monkeypatch, ctx_factory, status
 ):
     server = await _add(session, _server("hidden", AccessPolicyEnum.ALLOWED_PRINCIPALS))
+    await _tool(session, server.id)
     call = AsyncMock(return_value={"content": [{"type": "text", "text": "ok"}]})
     monkeypatch.setattr(mcp_servers, "call_tool", call)
 
@@ -618,6 +642,7 @@ async def test_tool_call_audits_the_tool_name_and_outcome_not_the_arguments(
         session, _server("granted", AccessPolicyEnum.ALLOWED_PRINCIPALS)
     )
     await _grant(session, server.id, MEMBER_ID)
+    await _tool(session, server.id)
     call = AsyncMock(return_value={"content": [], "isError": True})
     monkeypatch.setattr(mcp_servers, "call_tool", call)
 
@@ -642,6 +667,7 @@ async def test_a_tool_call_connection_failure_is_a_400(app, session, monkeypatch
         session, _server("granted", AccessPolicyEnum.ALLOWED_PRINCIPALS)
     )
     await _grant(session, server.id, MEMBER_ID)
+    await _tool(session, server.id)
     monkeypatch.setattr(
         mcp_servers,
         "call_tool",
@@ -654,6 +680,110 @@ async def test_a_tool_call_connection_failure_is_a_400(app, session, monkeypatch
         )
 
     assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_tool_call_rejects_an_unsynced_tool(app, session, monkeypatch):
+    server = await _add(
+        session, _server("granted", AccessPolicyEnum.ALLOWED_PRINCIPALS)
+    )
+    await _grant(session, server.id, MEMBER_ID)
+    call = AsyncMock(return_value={"content": []})
+    monkeypatch.setattr(mcp_servers, "call_tool", call)
+
+    async with _client(app, session, _member_ctx()) as client:
+        response = await client.post(
+            f"/mcp-servers/{server.id}/tools/call", json={"name": "lookup"}
+        )
+
+    assert response.status_code == 404
+    call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tool_call_rejects_a_disabled_tool(app, session, monkeypatch):
+    server = await _add(
+        session, _server("granted", AccessPolicyEnum.ALLOWED_PRINCIPALS)
+    )
+    await _grant(session, server.id, MEMBER_ID)
+    await _tool(session, server.id, enabled=False)
+    call = AsyncMock(return_value={"content": []})
+    monkeypatch.setattr(mcp_servers, "call_tool", call)
+
+    async with _client(app, session, _member_ctx()) as client:
+        response = await client.post(
+            f"/mcp-servers/{server.id}/tools/call", json={"name": "lookup"}
+        )
+
+    assert response.status_code == 403
+    call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tool_call_rejects_a_narrower_tool_override(app, session, monkeypatch):
+    # The provider admits any authenticated user (AUTHED), but the tool narrows
+    # to ALLOWED_PRINCIPALS with no grant naming the caller: the test panel must
+    # not dial it with the platform's credentials.
+    server = await _add(session, _server("open", AccessPolicyEnum.AUTHED))
+    await _tool(session, server.id, access_policy=AccessPolicyEnum.ALLOWED_PRINCIPALS)
+    call = AsyncMock(return_value={"content": []})
+    monkeypatch.setattr(mcp_servers, "call_tool", call)
+
+    async with _client(app, session, _member_ctx()) as client:
+        response = await client.post(
+            f"/mcp-servers/{server.id}/tools/call", json={"name": "lookup"}
+        )
+
+    assert response.status_code == 403
+    call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tool_call_allows_a_granted_tool_override(app, session, monkeypatch):
+    server = await _add(session, _server("open", AccessPolicyEnum.AUTHED))
+    tool = await _tool(
+        session, server.id, access_policy=AccessPolicyEnum.ALLOWED_PRINCIPALS
+    )
+    await _add(
+        session,
+        McpToolPrincipalLink(tool_id=tool.id, principal_id=MEMBER_ID),
+    )
+    call = AsyncMock(return_value={"content": [{"type": "text", "text": "ok"}]})
+    monkeypatch.setattr(mcp_servers, "call_tool", call)
+
+    async with _client(app, session, _member_ctx()) as client:
+        response = await client.post(
+            f"/mcp-servers/{server.id}/tools/call", json={"name": "lookup"}
+        )
+
+    assert response.status_code == 200
+    call.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ctx_factory,status",
+    [
+        (_outsider_ctx, 404),
+        (_member_ctx, 200),
+        (_owner_ctx, 200),
+        (_admin_all_ctx, 200),
+    ],
+    ids=["consumption-outsider", "org-member", "org-owner", "admin"],
+)
+async def test_server_tools_catalog_is_management_scoped(
+    app, session, ctx_factory, status
+):
+    # Governance state (enabled, policy override) is the management view: a
+    # consumption-only caller from another Org must not read it, while the
+    # owning Org's members and admins can.
+    server = await _add(session, _server("catalog", AccessPolicyEnum.AUTHED))
+    await _tool(session, server.id)
+
+    async with _client(app, session, ctx_factory()) as client:
+        response = await client.get(f"/mcp-servers/{server.id}/tools")
+
+    assert response.status_code == status
 
 
 @pytest.mark.asyncio

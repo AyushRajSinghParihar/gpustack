@@ -1498,6 +1498,7 @@ async def ensure_mcp_server_registries(
         mcp_server_registry(server)
         for server in servers
         if getattr(server, "state", None) != McpServerStateEnum.DISABLED
+        and not getattr(server, "builtin", False)
     ]
     await ensure_mcp_bridge(
         client=higress_api,

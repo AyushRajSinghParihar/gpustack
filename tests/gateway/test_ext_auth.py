@@ -38,6 +38,7 @@ from gpustack.gateway.ext_auth import (
 )
 from gpustack.schemas.api_keys import PermissionScope
 from gpustack.schemas.model_routes import AccessPolicyEnum
+from gpustack.schemas.mcp_servers import McpServerStateEnum
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.bus import EventType
 from gpustack.server.gateway_auth_reconciler import (
@@ -1461,16 +1462,21 @@ def test_an_mcp_server_policy_change_flushes_but_its_churn_does_not():
         assert reconciler._mcp_server_may_change_rules(changed) is True
 
 
-def test_a_disabled_mcp_server_flushes_with_an_unchanged_policy():
+@pytest.mark.parametrize(
+    "state",
+    ["disabled", "DISABLED", McpServerStateEnum.DISABLED],
+    ids=["value", "name", "enum"],
+)
+def test_a_disabled_mcp_server_flushes_with_an_unchanged_policy(state):
     """Disabling takes the server out of both lists, and the edge skip has to
     go before its Ingress finishes landing. The policy is unchanged, so only
-    the spec state can carry the revocation."""
+    the spec state can carry the revocation. The state arrives in three shapes
+    depending on the event path: the JSON value, the column-stored name, and
+    the hydrated enum member; all three must flush."""
     reconciler = _reconciler({})
     reconciler._applied_route_policies = {("mcp_server", 7): "authed_mcp"}
 
-    disabled = _route_event(
-        id=7, access_policy=AccessPolicyEnum.AUTHED, state="disabled"
-    )
+    disabled = _route_event(id=7, access_policy=AccessPolicyEnum.AUTHED, state=state)
     enabled = _route_event(id=7, access_policy=AccessPolicyEnum.AUTHED, state="enabled")
 
     assert reconciler._mcp_server_may_change_rules(disabled) is True

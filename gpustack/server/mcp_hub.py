@@ -332,6 +332,25 @@ async def _list_tools(
     )
 
 
+async def _direct_connect_path(server: McpServer) -> str:
+    """The public path a client connects to for this provider.
+
+    Mirrors the REST projection: the built-in assistant lives at ``/mcp``,
+    every other provider at ``/mcp/{owner_name}/{slug}``. The owner is the
+    server's Org, which is tenant-set and not necessarily the platform
+    principal whose name is ``default``.
+    """
+    if getattr(server, "builtin", False):
+        return "/mcp"
+    from gpustack.schemas.principals import Principal
+    from gpustack.server.db import async_session
+
+    async with async_session() as session:
+        owner = await Principal.one_by_id(session, server.owner_principal_id)
+    owner_name = getattr(owner, "name", None) or "default"
+    return f"/mcp/{owner_name}/{server.slug}"
+
+
 async def _call_tool(
     _context: ServerRequestContext, params: types.CallToolRequestParams
 ) -> types.CallToolResult:
@@ -350,12 +369,12 @@ async def _call_tool(
     if server.state != McpServerStateEnum.ENABLED:
         raise McpClientError(
             f"provider {slug!r} is not aggregated in the hub; "
-            f"connect directly to /mcp/default/{slug}"
+            f"connect directly to {await _direct_connect_path(server)}"
         )
     if getattr(server, "session_required", False):
         raise McpClientError(
             f"upstream requires a session; hub call unsupported, "
-            f"connect directly to /mcp/default/{server.slug}"
+            f"connect directly to {await _direct_connect_path(server)}"
         )
     if server.builtin:
         result = await _builtin_call(request, ctx, tool, params.arguments)
@@ -366,7 +385,7 @@ async def _call_tool(
         # not become a second, unguarded forwarding path.
         raise McpClientError(
             "hub tools/call is routed by the gateway to the provider path; "
-            f"connect directly to /mcp/default/{server.slug}"
+            f"connect directly to {await _direct_connect_path(server)}"
         )
     if result.get("content"):
         # Let the SDK parse the content blocks (text / image / resource ...) and

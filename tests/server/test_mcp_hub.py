@@ -40,6 +40,7 @@ def _server(
         builtin=builtin,
         session_required=session_required,
         state=state,
+        owner_principal_id=1,
         endpoint_url="https://mcp.example.com/mcp",
         transport=SimpleNamespace(value="streamable_http"),
     )
@@ -310,6 +311,9 @@ async def test_call_tool_routes_builtin_in_process(monkeypatch):
 async def test_call_tool_refuses_a_session_bound_provider(monkeypatch):
     server = _server("context7", session_required=True)
     monkeypatch.setattr(mcp_hub, "_callable_servers", AsyncMock(return_value=[server]))
+    monkeypatch.setattr(
+        mcp_hub, "_direct_connect_path", AsyncMock(return_value="/mcp/org-a/context7")
+    )
     token = mcp_hub._caller.set((SimpleNamespace(), SimpleNamespace()))
     try:
         params = SimpleNamespace(name="context7___resolve-library-id", arguments={})
@@ -326,6 +330,9 @@ async def test_call_tool_does_not_proxy_external_providers(monkeypatch):
     that bypasses the edge policy."""
     server = _server("context7")
     monkeypatch.setattr(mcp_hub, "_callable_servers", AsyncMock(return_value=[server]))
+    monkeypatch.setattr(
+        mcp_hub, "_direct_connect_path", AsyncMock(return_value="/mcp/org-a/context7")
+    )
     token = mcp_hub._caller.set((SimpleNamespace(), SimpleNamespace()))
     try:
         params = SimpleNamespace(name="context7___resolve-library-id", arguments={})
@@ -333,6 +340,26 @@ async def test_call_tool_does_not_proxy_external_providers(monkeypatch):
             await mcp_hub._call_tool(None, params)
     finally:
         mcp_hub._caller.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_direct_connect_path_uses_the_owner_name(monkeypatch, no_db):
+    from gpustack.schemas.principals import Principal
+
+    server = _server("context7")
+    server.owner_principal_id = 42
+    monkeypatch.setattr(
+        Principal,
+        "one_by_id",
+        AsyncMock(return_value=SimpleNamespace(name="org-a")),
+    )
+    assert await mcp_hub._direct_connect_path(server) == "/mcp/org-a/context7"
+
+
+@pytest.mark.asyncio
+async def test_direct_connect_path_for_builtin_is_the_hub():
+    server = _server("gpustack-helper", builtin=True)
+    assert await mcp_hub._direct_connect_path(server) == "/mcp"
 
 
 @pytest.mark.asyncio

@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError, StatementError
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     BadRequestException,
+    ForbiddenException,
     HTTPException,
     InternalServerErrorException,
     InvalidException,
@@ -992,6 +993,40 @@ async def call_mcp_server_tool(
                 duration_ms=_elapsed_ms(started),
             )
         try:
+            # A manager (the owning Org's OWNER or a platform admin) tests the
+            # server's tools freely, including ones not yet synced. A consumer
+            # admitted by the server-level gate above must still honor the same
+            # tool governance the hub serves: a tool absent from the catalog,
+            # disabled, or narrowed by an override the caller does not satisfy is
+            # not callable here with the platform's stored credentials.
+            if not _manages_server(ctx, server):
+                from gpustack.server.mcp_tool_service import (
+                    get_server_tool,
+                    tool_allowed_for_user,
+                )
+
+                tool = await get_server_tool(session, id, input.name)
+                if tool is None:
+                    audit.record(
+                        "denied",
+                        resource=server,
+                        extra={"tool_name": input.name, "reason": "not_in_catalog"},
+                    )
+                    raise NotFoundException(
+                        message=(
+                            f"tool {input.name!r} is not in the catalog; "
+                            "sync the server first"
+                        )
+                    )
+                if not await tool_allowed_for_user(session, tool, server, ctx.user):
+                    audit.record(
+                        "denied",
+                        resource=server,
+                        extra={"tool_name": input.name, "reason": "not_allowed"},
+                    )
+                    raise ForbiddenException(
+                        message=f"tool {input.name!r} is not available to you"
+                    )
             result = await call_tool(
                 server.endpoint_url,
                 server.transport.value,
@@ -1035,11 +1070,13 @@ async def get_mcp_server_tools(
     Unlike ``tools/discover`` (a live upstream pull), this returns the stored
     rows with their governance state — enabled, policy override — so the detail
     page can manage them. The built-in assistant keeps its tools in code and
-    has no rows here.
+    has no rows here. Visibility is the management view (the owning Org or a
+    platform admin), not the consumption fallback: governance state must not
+    leak to a consumption-only caller from another Org.
     """
     from gpustack.server.mcp_tool_service import tool_public
 
-    server = await _readable_server(session, ctx, id)
+    server = await _visible_server(session, ctx, id)
     result = await McpTool.paginated_by_query(
         session=session,
         page=params.page,
