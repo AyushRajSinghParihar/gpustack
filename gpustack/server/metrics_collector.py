@@ -1526,7 +1526,10 @@ async def _load_mcp_servers(
     servers = await McpServer.all_by_fields(
         session=session,
         fields={},
-        extra_conditions=[McpServer.id.in_(server_ids)],
+        extra_conditions=[
+            McpServer.id.in_(server_ids),
+            McpServer.deleted_at.is_(None),
+        ],
     )
     return {server.id: server for server in servers}
 

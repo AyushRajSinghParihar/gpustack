@@ -452,7 +452,10 @@ async def create_mcp_server(
             )
 
         source = input.model_dump(exclude={"auth", "principals"})
-        source["auth"] = merge_mcp_server_auth(None, input.auth)
+        try:
+            source["auth"] = merge_mcp_server_auth(None, input.auth)
+        except ValueError as e:
+            raise BadRequestException(message=str(e))
         source["owner_principal_id"] = target_org_id
         # A live server starts syncing immediately; a disabled one is already
         # in its terminal status and never probes the upstream.
@@ -647,7 +650,10 @@ async def update_mcp_server(
         # path, so changing it would break every client that already points
         # at the server. Renaming means delete and recreate.
         if "auth" in input.model_fields_set:
-            data["auth"] = merge_mcp_server_auth(server.auth, input.auth)
+            try:
+                data["auth"] = merge_mcp_server_auth(server.auth, input.auth)
+            except ValueError as e:
+                raise BadRequestException(message=str(e))
         # Every update re-syncs, so a live server goes back to syncing until
         # the probe and the route land again. Disabling is terminal: it clears
         # the observed status and never dials the upstream.
@@ -694,8 +700,13 @@ async def delete_mcp_server(
             await server.delete(session)
             audit.record("committed", resource=server)
         except Exception as e:
+            if isinstance(e, StatementError):
+                e.hide_parameters = True
+            logger.exception("Failed to delete MCP server %s", id)
             await session.rollback()
-            raise InternalServerErrorException(f"Failed to delete MCP server {id}: {e}")
+            raise InternalServerErrorException(
+                message=f"Failed to delete MCP server {id}"
+            ) from None
 
 
 async def _list_server_principals(

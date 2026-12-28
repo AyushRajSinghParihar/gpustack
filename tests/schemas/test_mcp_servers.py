@@ -125,11 +125,19 @@ def test_merge_replaces_an_unmasked_secret():
     assert merged["token"] == "new"
 
 
-def test_merge_drops_a_masked_secret_with_nothing_stored():
-    merged = merge_mcp_server_auth(
-        None, McpServerAuth(type="bearer", token=SECRET_MASK)
-    )
-    assert "token" not in merged
+@pytest.mark.parametrize(
+    "auth",
+    [
+        McpServerAuth(type="bearer", token=SECRET_MASK),
+        McpServerAuth(type="headers", headers={"X-New": SECRET_MASK}),
+    ],
+)
+def test_merge_rejects_a_masked_secret_with_nothing_stored(auth):
+    # A mask means "keep the stored secret"; with nothing stored it cannot be
+    # honoured, so the merge refuses it rather than persisting the mask string
+    # or silently dropping the credential the auth type declares.
+    with pytest.raises(ValueError):
+        merge_mcp_server_auth(None, auth)
 
 
 def test_merge_without_an_auth_block_keeps_the_stored_one():

@@ -279,16 +279,21 @@ def merge_mcp_server_auth(
     for secret_field in ("token", "password"):
         if merged.get(secret_field) == SECRET_MASK:
             if stored.get(secret_field) is None:
-                merged.pop(secret_field, None)
-            else:
-                merged[secret_field] = stored[secret_field]
+                raise ValueError(
+                    f"masked {secret_field} has no stored value; re-enter the secret"
+                )
+            merged[secret_field] = stored[secret_field]
     incoming_headers = incoming.headers
     if incoming_headers is not None:
         stored_headers = stored.get("headers")
         stored_headers = stored_headers if isinstance(stored_headers, dict) else {}
         merged_headers: Dict[str, str] = {}
         for name, value in incoming_headers.items():
-            if value == SECRET_MASK and name in stored_headers:
+            if value == SECRET_MASK:
+                if name not in stored_headers:
+                    raise ValueError(
+                        f"masked value for unknown header {name!r}; re-enter the secret"
+                    )
                 merged_headers[name] = stored_headers[name]
             else:
                 merged_headers[name] = value

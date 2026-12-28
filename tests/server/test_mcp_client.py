@@ -54,6 +54,11 @@ def test_invalid_endpoint_urls(url):
         "224.0.0.1",
         "0.0.0.0",
         "240.0.0.1",
+        # IPv4-mapped IPv6 forms carry the IPv4 policy: the metadata address
+        # in mapped form is neither link-local nor loopback on its own.
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:224.0.0.1",
     ],
 )
 def test_addresses_no_allowlist_can_reach(address):
@@ -90,6 +95,16 @@ def test_loopback_stays_refused_even_when_allowlisted(monkeypatch):
 
 def test_public_addresses_are_reachable():
     assert _refuse_address(ipaddress.ip_address("93.184.216.34")) is None
+
+
+def test_a_malformed_private_cidr_is_a_client_error(monkeypatch):
+    # A config typo degrades to the clean per-request error the callers render,
+    # not an unhandled ValueError escaping as a 500 mid-request.
+    monkeypatch.setattr(
+        "gpustack.envs.MCP_ALLOW_PRIVATE_CIDRS", "10.0.0.0/8,not-a-cidr"
+    )
+    with pytest.raises(McpClientError):
+        _refuse_address(ipaddress.ip_address("10.1.2.3"))
 
 
 def test_tools_are_parsed_and_capped_by_the_caller():

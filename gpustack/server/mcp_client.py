@@ -129,8 +129,8 @@ def _allowed_private_networks() -> List[ipaddress.IPv4Network | ipaddress.IPv6Ne
         try:
             networks.append(ipaddress.ip_network(entry, strict=False))
         except ValueError as e:
-            raise ValueError(
-                f"GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS entry {entry!r} is not a " "CIDR"
+            raise McpClientError(
+                f"GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS entry {entry!r} is not a CIDR"
             ) from e
     return networks
 
@@ -144,6 +144,12 @@ def _refuse_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> Option
     unless an operator listed its CIDR, which is how a cluster-internal MCP
     server is opted in.
     """
+    # An IPv4-mapped IPv6 address (``::ffff:169.254.169.254``) carries its
+    # IPv4 policy in the mapped address: the IPv6 form of the cloud-metadata
+    # address is neither link-local nor loopback on its own, so unwrap it
+    # before the checks rather than letting it slip through.
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     if ip.is_loopback:
         return "loopback address"
     if ip.is_link_local:

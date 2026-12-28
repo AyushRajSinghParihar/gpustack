@@ -1464,3 +1464,49 @@ def test_store_usage_metrics_loads_lora_base_model_by_id(monkeypatch):
     assert "name in" in sql
     assert "id in" in sql
     assert "1" in sql
+
+
+@pytest.mark.asyncio
+async def test_load_mcp_servers_skips_soft_deleted_rows():
+    # A soft-deleted server must not snapshot its name or owner onto a usage
+    # row: the reported slug stands alone, the way a deleted model's does.
+    from datetime import datetime, timezone
+
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel import SQLModel
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.mcp_servers import McpServer
+    from gpustack.schemas.model_routes import AccessPolicyEnum
+    from gpustack.server.metrics_collector import _load_mcp_servers
+
+    engine = create_async_engine("sqlite+aiosqlite://")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all, tables=[McpServer.__table__])
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        live = McpServer(
+            name="live",
+            slug="live",
+            endpoint_url="https://x/mcp",
+            access_policy=AccessPolicyEnum.AUTHED,
+            owner_principal_id=1,
+        )
+        gone = McpServer(
+            name="gone",
+            slug="gone",
+            endpoint_url="https://y/mcp",
+            access_policy=AccessPolicyEnum.AUTHED,
+            owner_principal_id=2,
+        )
+        s.add_all([live, gone])
+        await s.commit()
+        await s.refresh(live)
+        await s.refresh(gone)
+        gone.deleted_at = datetime.now(timezone.utc)
+        s.add(gone)
+        await s.commit()
+
+        result = await _load_mcp_servers(s, {live.id, gone.id})
+    await engine.dispose()
+
+    assert set(result) == {live.id}
